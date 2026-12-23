@@ -1,0 +1,3 @@
+# sites-dashboard
+include "__SITES_DASHBOARD_DIR__/etc/nginx/sites-enabled/*.conf";
+server { listen 80; server_name localhost; location = /__sites_dashboard_ready { return 200 "ready"; } }

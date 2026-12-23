@@ -1,0 +1,1497 @@
+#!/usr/bin/env python3
+"""
+sites - Website & Service Manager
+CLI (Typer+Rich) + TUI Dashboard (Textual)
+"""
+
+import os
+import sys
+import re
+import json
+import time
+import shutil
+import subprocess
+from datetime import datetime
+from pathlib import Path
+from typing import Optional, List
+
+from sites_config import RuntimeConfig, load_config
+from sites_platform import ServiceManager
+
+RUNTIME: Optional[RuntimeConfig] = None
+
+
+def get_runtime(runtime: Optional[RuntimeConfig] = None) -> RuntimeConfig:
+    global RUNTIME
+    if runtime is not None:
+        return runtime
+    if RUNTIME is None:
+        RUNTIME = load_config()
+    return RUNTIME
+
+
+def run(cmd: list, timeout: int = 15) -> tuple[str, str, int]:
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.stdout.strip(), r.stderr.strip(), r.returncode
+    except FileNotFoundError:
+        return "", f"Command not found: {cmd[0]}", -1
+    except subprocess.TimeoutExpired:
+        return "", "Timed out", -1
+
+
+_admin_ready = False
+
+
+def ensure_admin() -> bool:
+    """Cache a sudo credential on the tty once; bare sudo -n fails in a fresh terminal."""
+    global _admin_ready
+    if _admin_ready or os.geteuid() == 0:
+        return True
+    _admin_ready = True
+    try:
+        return subprocess.run(["sudo", "-v"], check=False).returncode == 0
+    except OSError:
+        return False
+
+
+def pkexec(cmd: list) -> tuple[str, str, int]:
+    ensure_admin()
+    return run(["sudo", "-n"] + cmd)
+
+
+def get_site_info(name: str, runtime: Optional[RuntimeConfig] = None) -> dict:
+    runtime = get_runtime(runtime)
+    conf = runtime.runtime.nginx_available / f"{name}.conf"
+    info = {"name": name, "enabled": False, "php": "-", "type": "site", "root": "", "domain": name}
+    if not conf.exists():
+        return info
+    if (runtime.runtime.nginx_enabled / f"{name}.conf").exists():
+        info["enabled"] = True
+    text = conf.read_text()
+    m = re.search(r"root\s+(\S+);", text)
+    if m:
+        info["root"] = m.group(1)
+    m = re.search(r"fastcgi_pass\s+(?:unix:)?([^;]+)", text)
+    if m:
+        sock = m.group(1)
+        service = runtime.runtime.php_service
+        # php83-fpm -> 8.3 (no dot in the MacPorts service name)
+        vm = re.search(r"php@?(\d)\.(\d+)", service) or re.search(r"php(\d)(\d+)", service)
+        version = f"{vm[1]}.{vm[2]}" if vm else None
+        socket_version = re.search(r"php(\d+\.\d+)", sock)
+        if sock == str(runtime.runtime.php_socket):
+            info["php"] = version if version else service
+        else:
+            info["php"] = socket_version[1] if socket_version else sock
+    if info["root"]:
+        rp = Path(info["root"])
+        if (rp / "wp-config.php").exists() or (rp / "wp-admin").exists():
+            info["type"] = "WP"
+        elif (rp / "index.php").exists():
+            idx = (rp / "index.php").read_text()
+            if "CodeIgniter" in idx or "CI_" in idx or "BASEPATH" in idx:
+                info["type"] = "CI"
+    return info
+
+
+def get_all_sites(runtime: Optional[RuntimeConfig] = None) -> list:
+    runtime = get_runtime(runtime)
+    sites = []
+    if not runtime.runtime.nginx_available.exists():
+        return sites
+    for f in sorted(runtime.runtime.nginx_available.glob("*.conf")):
+        sites.append(get_site_info(f.stem, runtime))
+    return sites
+
+
+def get_service_status(runtime: Optional[RuntimeConfig] = None, runner=None) -> list:
+    runtime = get_runtime(runtime)
+    manager = ServiceManager(runtime.runtime, runner)
+    services = [
+        ("nginx", "Port 80/443"),
+        ("mailpit", "UI http://127.0.0.1:8025"),
+        ("mariadb", f"Socket {runtime.runtime.database_socket}" if runtime.runtime.database_socket else "Port 3306"),
+        (runtime.runtime.php_service, f"Socket {runtime.runtime.php_socket}"),
+    ]
+    result = []
+    for name, info in services:
+        status = manager.status(name)
+        result.append({"name": name, "status": status, "info": info})
+    return result
+
+
+def site_http_check(name: str) -> int:
+    out, _, _ = run(["curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "5", f"http://{name}/"])
+    try:
+        return int(out)
+    except ValueError:
+        return 0
+
+
+# ============= CLI (Typer + Rich) =============
+def cli_list():
+    from rich.console import Console
+    from rich.table import Table
+    from rich import box
+
+    console = Console()
+    sites = get_all_sites()
+
+    table = Table(box=box.ROUNDED, title="[bold]Sites[/bold]", caption=f"Total: {len(sites)}")
+    table.add_column("Site", style="cyan")
+    table.add_column("Status", style="bold")
+    table.add_column("PHP", style="magenta")
+    table.add_column("Type", style="green")
+    table.add_column("Root")
+
+    for s in sites:
+        status = "[green]ON[/green]" if s["enabled"] else "[red]OFF[/red]"
+        table.add_row(s["name"], status, s["php"], s["type"], s["root"])
+
+    console.print(table)
+
+    svcs = get_service_status()
+    stable = Table(box=box.SIMPLE, title="[bold]Services[/bold]")
+    stable.add_column("Service")
+    stable.add_column("Status", style="bold")
+    stable.add_column("Info")
+    for svc in svcs:
+        if svc["status"] == "active":
+            st = "[green]active[/green]"
+        elif svc["status"] == "failed":
+            st = "[red]failed[/red]"
+        else:
+            st = f"[yellow]{svc['status']}[/yellow]"
+        stable.add_row(svc["name"], st, svc["info"])
+    console.print(stable)
+
+
+def cli_check():
+    from rich.console import Console
+    from rich.table import Table
+    from rich import box
+    from rich.progress import Progress
+
+    console = Console()
+    sites = get_all_sites()
+
+    table = Table(box=box.ROUNDED, title="[bold]HTTP Check[/bold]")
+    table.add_column("Site", style="cyan")
+    table.add_column("HTTP", style="bold")
+    table.add_column("URL")
+
+    with Progress() as progress:
+        task = progress.add_task("Checking...", total=len(sites))
+        for s in sites:
+            if not s["enabled"]:
+                table.add_row(s["name"], "[yellow]OFF[/yellow]", "-")
+            else:
+                code = site_http_check(s["name"])
+                if code == 200 or code == 301 or code == 302:
+                    cs = f"[green]{code}[/green]"
+                elif code == 0:
+                    cs = "[red]000[/red]"
+                else:
+                    cs = f"[red]{code}[/red]"
+                table.add_row(s["name"], cs, f"http://{s['domain']}/")
+            progress.update(task, advance=1)
+
+    console.print(table)
+
+
+def cli_services(runtime: Optional[RuntimeConfig] = None, runner=None):
+    from rich.console import Console
+    from rich.table import Table
+    from rich import box
+
+    console = Console()
+    svcs = get_service_status(runtime, runner)
+    table = Table(box=box.ROUNDED, title="[bold]Services[/bold]")
+    table.add_column("Service", style="cyan")
+    table.add_column("Status", style="bold")
+    table.add_column("Info")
+
+    for svc in svcs:
+        if svc["status"] == "active":
+            st = "[green]active[/green]"
+        elif svc["status"] == "failed":
+            st = "[red]failed[/red]"
+        else:
+            st = f"[yellow]{svc['status']}[/yellow]"
+        table.add_row(svc["name"], st, svc["info"])
+    console.print(table)
+
+
+def cli_enable(name: str):
+    from rich.console import Console
+    console = Console()
+    conf = get_runtime().runtime.nginx_available / f"{name}.conf"
+    if not conf.exists():
+        console.print(f"[red]Error:[/red] {name}.conf not found")
+        return
+    link = get_runtime().runtime.nginx_enabled / f"{name}.conf"
+    if link.exists():
+        console.print(f"[yellow]{name} is already enabled[/yellow]")
+        return
+    _, err, rc = pkexec(["ln", "-sf", str(conf), str(link)])
+    if rc != 0:
+        console.print(f"[red]Error:[/red] {err}")
+        return
+    _, err, rc = pkexec([nginx_binary(), "-s", "reload"])
+    if rc == 0:
+        console.print(f"[green]Enabled {name}[/green]")
+    else:
+        console.print(f"[red]Nginx reload failed:[/red] {err}")
+
+
+def cli_disable(name: str):
+    from rich.console import Console
+    console = Console()
+    link = get_runtime().runtime.nginx_enabled / f"{name}.conf"
+    if not link.exists():
+        console.print(f"[yellow]{name} is already disabled[/yellow]")
+        return
+    _, err, rc = pkexec(["rm", "-f", str(link)])
+    if rc != 0:
+        console.print(f"[red]Error:[/red] {err}")
+        return
+    _, err, rc = pkexec([nginx_binary(), "-s", "reload"])
+    if rc == 0:
+        console.print(f"[green]Disabled {name}[/green]")
+    else:
+        console.print(f"[red]Nginx reload failed:[/red] {err}")
+
+
+def cli_start(runtime: Optional[RuntimeConfig] = None, runner=None):
+    from rich.console import Console
+    console = Console()
+    with console.status("[bold]Starting services..."):
+        if not service_action("start", runtime=runtime, runner=runner):
+            return
+    console.print("[green]All services started[/green]")
+    cli_services(runtime, runner)
+
+
+def cli_stop(runtime: Optional[RuntimeConfig] = None, runner=None):
+    from rich.console import Console
+    console = Console()
+    with console.status("[bold]Stopping services..."):
+        if not service_action("stop", runtime=runtime, runner=runner):
+            return
+    console.print("[yellow]All services stopped[/yellow]")
+    cli_services(runtime, runner)
+
+
+def cli_restart(target: Optional[str] = None, runtime: Optional[RuntimeConfig] = None, runner=None):
+    from rich.console import Console
+    console = Console()
+    if target:
+        console.print(f"[bold]Restarting {target}...[/bold]")
+        if not service_action("restart", target, runtime, runner):
+            return
+        console.print(f"[green]{target} restarted[/green]")
+    else:
+        with console.status("[bold]Restarting all services..."):
+            if not service_action("restart", runtime=runtime, runner=runner):
+                return
+        console.print("[green]All services restarted[/green]")
+        cli_services(runtime, runner)
+
+
+def service_action(action, target=None, runtime=None, runner=None) -> bool:
+    from rich.console import Console
+    runtime = get_runtime(runtime)
+    manager = ServiceManager(runtime.runtime, runner)
+    services = [target] if target else ["mariadb", "mailpit", runtime.runtime.php_service, "nginx"]
+    if action == "stop":
+        services.reverse()
+    # MacPorts mariadb/php services go through sudo -n port load/unload
+    if runtime.runtime.platform == "macos" and runtime.runtime.macos_package_manager == "macports" \
+            and any(s in services for s in ("mariadb", runtime.runtime.php_service)):
+        ensure_admin()
+    success = True
+    for service in services:
+        if action in {"start", "restart"}:
+            result = getattr(manager, action)(service, persistent=runtime.runtime.platform == "macos")
+        else:
+            result = manager.stop(service)
+        if result.returncode:
+            Console().print(f"[red]Error {action} {service}:[/red] {result.stderr or result.stdout}")
+            success = False
+    return success
+
+
+# ============= Site Creation =============
+def cli_create(domain: str, wp: bool = False):
+    """Create a new site using newsite script"""
+    import subprocess as sp
+    from rich.console import Console
+    console = Console()
+
+    override = os.environ.get("SITES_NEWSITE")
+    sibling = Path(__file__).resolve().with_name("newsite")
+    newsite = Path(override).expanduser() if override else (
+        sibling if sibling.is_file() and os.access(sibling, os.X_OK) else shutil.which("newsite")
+    )
+    if not newsite or not Path(newsite).is_file() or not os.access(newsite, os.X_OK):
+        console.print("[red]Error:[/red] newsite script not found")
+        return
+
+    if os.geteuid() != 0:
+        try:
+            authorization = sp.run(["sudo", "-v"], check=False)
+        except OSError as error:
+            console.print(f"[red]Cannot request administrator authorization:[/red] {error}")
+            return
+        if authorization.returncode:
+            console.print("[red]Administrator authorization was not granted; site creation cancelled.[/red]")
+            return
+
+    cmd = [str(newsite), domain]
+    if wp:
+        cmd.append("--wp")
+
+    with console.status(f"[bold]Creating {domain}..."):
+        result = sp.run(cmd, capture_output=True, text=True, timeout=300)
+
+    if result.returncode == 0:
+        console.print(f"[green]✓ {domain} created successfully![/green]")
+        if result.stdout:
+            console.print(result.stdout)
+        # Fix WordPress permissions after creation
+        if wp:
+            site_path = get_runtime().webroot / domain
+            if site_path.exists():
+                fix_wp_permissions(site_path)
+                console.print(f"[green]✓ Permissions fixed for {domain}[/green]")
+    else:
+        console.print(f"[red]Error:[/red] {result.stderr or result.stdout}")
+
+
+# ============= Helpers =============
+def get_wp_config(path: Path) -> Optional[dict]:
+    wp = path / "wp-config.php"
+    if not wp.exists():
+        return None
+    text = wp.read_text()
+    info = {}
+    m = re.search(r"define\(\s*'DB_NAME',\s*'([^']+)'\s*\)", text)
+    if m: info["db_name"] = m.group(1)
+    m = re.search(r"define\(\s*'DB_USER',\s*'([^']+)'\s*\)", text)
+    if m: info["db_user"] = m.group(1)
+    m = re.search(r"define\(\s*'DB_PASSWORD',\s*'([^']+)'\s*\)", text)
+    if m: info["db_pass"] = m.group(1)
+    return info if info.get("db_name") else None
+
+
+def is_wp(path: Path) -> bool:
+    return (path / "wp-config.php").exists() or (path / "wp-admin").exists()
+
+
+def database_binary(name: str) -> str:
+    runtime = get_runtime().runtime
+    if runtime.platform == "macos" and runtime.macos_package_manager == "macports":
+        version = re.fullmatch(r"mariadb-(\d+\.\d+)-server", runtime.database_service)
+        binaries = {"mysql": "mariadb", "mysqldump": "mariadb-dump"}
+        if version and name in binaries:
+            return str(runtime.brew_prefix / "lib" / f"mariadb-{version[1]}" / "bin" / binaries[name])
+    return name
+
+
+def php_binary() -> str:
+    """CLI php matching the FPM service (bare `php` here resolves to an old MAMP build)."""
+    runtime = get_runtime().runtime
+    if runtime.platform == "macos" and runtime.macos_package_manager == "macports":
+        m = re.search(r"php@?(\d+(?:\.\d+)?)", runtime.php_service)
+        if m:
+            return str(runtime.brew_prefix / "bin" / f"php{m[1]}")
+    return "php"
+
+
+def nginx_binary() -> str:
+    """Explicit nginx path; bare `nginx` under sudo may miss MacPorts' sbin."""
+    runtime = get_runtime().runtime
+    if runtime.platform == "macos" and runtime.macos_package_manager == "macports":
+        return str(runtime.brew_prefix / "sbin" / "nginx")
+    return "nginx"
+
+
+def db_dump(db_name: str, db_user: str, db_pass: str, out: Path):
+    env = os.environ.copy()
+    env["MYSQL_PWD"] = db_pass
+    if get_runtime().runtime.database_socket:
+        env["MYSQL_UNIX_PORT"] = str(get_runtime().runtime.database_socket)
+    subprocess.run(
+        [database_binary("mysqldump"), "-u", db_user, "--no-tablespaces", db_name],
+        stdout=out.open("w"), env=env, check=True, timeout=120,
+    )
+
+
+def db_import(db_name: str, db_user: str, db_pass: str, sql: Path):
+    env = os.environ.copy()
+    env["MYSQL_PWD"] = db_pass
+    if get_runtime().runtime.database_socket:
+        env["MYSQL_UNIX_PORT"] = str(get_runtime().runtime.database_socket)
+    subprocess.run(
+        [database_binary("mysql"), "-u", db_user, db_name],
+        stdin=sql.open(), env=env, check=True, timeout=300,
+    )
+
+
+def get_site_root(name: str) -> Optional[Path]:
+    info = get_site_info(name)
+    if info["root"]:
+        return Path(info["root"])
+    return None
+
+
+def fix_wp_permissions(site_path: Path) -> bool:
+    """Fix WordPress permissions for a single site"""
+    if not site_path.exists():
+        return False
+
+    runtime = get_runtime()
+    if runtime.runtime.platform == "linux":
+        run(["sudo", "-n", "usermod", "-aG", runtime.web_group, runtime.web_user])
+
+    ok = True
+
+    def privileged(*args: str) -> None:
+        nonlocal ok
+        if pkexec(list(args))[2] != 0:
+            ok = False
+
+    # Fix group ownership and permissions for wp-content
+    wp_content = site_path / "wp-content"
+    if wp_content.exists():
+        privileged("chgrp", "-R", runtime.web_group, str(wp_content))
+        privileged("chmod", "-R", "775", str(wp_content))
+
+    # Fix uploads directory specifically
+    uploads = wp_content / "uploads"
+    if uploads.exists():
+        privileged("chgrp", "-R", runtime.web_group, str(uploads))
+        privileged("chmod", "-R", "775", str(uploads))
+
+    # Fix upgrade directory
+    upgrade = wp_content / "upgrade"
+    if upgrade.exists():
+        privileged("chgrp", "-R", runtime.web_group, str(upgrade))
+        privileged("chmod", "-R", "775", str(upgrade))
+
+    # Fix plugin storage directories for ai1wm-backups
+    for storage_dir in site_path.rglob("ai1wm-backups"):
+        privileged("chgrp", "-R", runtime.web_group, str(storage_dir))
+        privileged("chmod", "-R", "775", str(storage_dir))
+
+    for storage_dir in site_path.rglob("all-in-one-wp-migration/storage"):
+        privileged("chgrp", "-R", runtime.web_group, str(storage_dir))
+        privileged("chmod", "-R", "775", str(storage_dir))
+
+    return ok
+
+
+def fix_all_permissions():
+    """Fix WordPress permissions for all sites"""
+    from rich.console import Console
+    from rich.progress import Progress
+    console = Console()
+
+    sites = get_all_sites()
+    wp_sites = [s for s in sites if s["type"] == "WP" and s["root"]]
+
+    if not wp_sites:
+        console.print("[yellow]No WordPress sites found[/yellow]")
+        return
+
+    with Progress() as progress:
+        task = progress.add_task("[bold]Fixing permissions...", total=len(wp_sites))
+        for s in wp_sites:
+            root = Path(s["root"])
+            if fix_wp_permissions(root):
+                progress.update(task, description=f"[bold]Fixed {s['name']}...")
+            progress.update(task, advance=1)
+
+    console.print(f"[green]✓ Permissions fixed for {len(wp_sites)} WordPress sites[/green]")
+
+
+def ensure_backup_dir(site: str) -> Path:
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    p = get_runtime().backup_dir / site / ts
+    p.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def backup_site(site: str, dest: Optional[Path] = None) -> Optional[Path]:
+    root = get_site_root(site)
+    if not root or not root.exists():
+        return None
+    if dest is None:
+        dest = ensure_backup_dir(site)
+    else:
+        dest.mkdir(parents=True, exist_ok=True)
+
+    meta = {"site": site, "date": datetime.now().isoformat(), "type": "site", "files": [], "db": None}
+
+    # Archive files with stdlib tarfile: BSD tar on macOS lacks GNU --transform,
+    # and arcname="." keeps entries at the site root so restore lands correctly.
+    import tarfile
+    files_tar = dest / "files.tar.gz"
+    with tarfile.open(files_tar, "w:gz") as archive:
+        archive.add(root, arcname=".")
+    meta["files"].append("files.tar.gz")
+
+    # DB dump if WordPress; a backup without its database is not a backup
+    if is_wp(root):
+        wp = get_wp_config(root)
+        if wp:
+            db_sql = dest / "database.sql"
+            try:
+                db_dump(wp["db_name"], wp["db_user"], wp["db_pass"], db_sql)
+            except Exception as error:
+                raise RuntimeError(f"Database dump failed for {site}; backup aborted ({error}).") from error
+            meta["db"] = "database.sql"
+            meta["type"] = "WP"
+
+    json.dump(meta, open(dest / "backup.json", "w"), indent=2)
+    return dest
+
+
+def restore_site(site: str, backup_path: Path):
+    root = get_site_root(site)
+    if not root:
+        # Try to create the directory
+        root = get_runtime().webroot / site
+        root.mkdir(parents=True, exist_ok=True)
+
+    meta_file = backup_path / "backup.json"
+    meta = json.load(open(meta_file)) if meta_file.exists() else {}
+
+    # Extract files
+    files_tar = backup_path / "files.tar.gz"
+    if files_tar.exists():
+        if root.exists():
+            shutil.rmtree(root)
+        root.mkdir(parents=True, exist_ok=True)
+        subprocess.run(
+            ["tar", "xzf", str(files_tar), "-C", str(root)],
+            check=True, timeout=120,
+        )
+
+    # Import DB
+    db_sql = backup_path / "database.sql"
+    if db_sql.exists():
+        wp = get_wp_config(root)
+        if wp:
+            try:
+                db_import(wp["db_name"], wp["db_user"], wp["db_pass"], db_sql)
+            except Exception as error:
+                print(f"Warning: database import for {site} failed ({error}); files were restored without the database.")
+
+    # Fix permissions
+    fix_wp_permissions(root)
+
+
+# ============= Operations =============
+def cli_backup(site: str):
+    from rich.console import Console
+    console = Console()
+
+    info = get_site_info(site)
+    if not info["root"]:
+        console.print(f"[red]Error:[/red] site '{site}' not found")
+        return
+
+    with console.status(f"[bold]Backing up {site}..."):
+        dest = backup_site(site)
+
+    if dest:
+        size = sum(f.stat().st_size for f in dest.rglob("*") if f.is_file())
+        console.print(f"[green]✓ Backup saved:[/green] {dest}")
+        console.print(f"  Size: {size / 1024 / 1024:.1f} MB")
+    else:
+        console.print(f"[red]Error:[/red] backup failed")
+
+
+def cli_restore(site: str, path: str):
+    from rich.console import Console
+    console = Console()
+    bp = Path(path)
+    if not bp.exists():
+        console.print(f"[red]Error:[/red] backup path not found: {path}")
+        return
+
+    with console.status(f"[bold]Restoring {site}..."):
+        restore_site(site, bp)
+    console.print(f"[green]✓ {site} restored from {path}[/green]")
+
+
+def cli_snapshot(site: str):
+    from rich.console import Console
+    console = Console()
+    info = get_site_info(site)
+    if not info["root"]:
+        console.print(f"[red]Error:[/red] site '{site}' not found")
+        return
+
+    snap_dir = get_runtime().backup_dir / site / "snapshot"
+    if snap_dir.exists():
+        shutil.rmtree(snap_dir)
+    snap_dir.mkdir(parents=True)
+
+    with console.status(f"[bold]Snapshotting {site}..."):
+        dest = backup_site(site, snap_dir)
+
+    if dest:
+        console.print(f"[green]✓ Snapshot saved:[/green] {dest}")
+    else:
+        console.print(f"[red]Error:[/red] snapshot failed")
+
+
+def cli_update_wp(site: str):
+    from rich.console import Console
+    console = Console()
+    root = get_site_root(site)
+    if not root or not is_wp(root):
+        console.print(f"[red]Error:[/red] '{site}' is not a WordPress site")
+        return
+
+    with console.status(f"[bold]Updating WordPress for {site}..."):
+        # Snapshot first
+        snap_dir = get_runtime().backup_dir / site / "pre-update"
+        if snap_dir.exists():
+            shutil.rmtree(snap_dir)
+        backup_site(site, snap_dir)
+
+        # Download latest WP
+        tmp = Path("/tmp") / f"wp-update-{site}"
+        if tmp.exists():
+            shutil.rmtree(tmp)
+        tmp.mkdir(parents=True)
+        subprocess.run(
+            ["curl", "-sL", "https://wordpress.org/latest.tar.gz", "-o", str(tmp / "wp.tgz")],
+            check=True, timeout=60,
+        )
+        subprocess.run(
+            ["tar", "xzf", str(tmp / "wp.tgz"), "-C", str(tmp)],
+            check=True, timeout=30,
+        )
+
+        # Replace ALL core files (root PHP files + wp-admin + wp-includes) so the
+        # installed core stays a consistent version. Preserve wp-config.php and wp-content.
+        src_wp = tmp / "wordpress"
+        for item in src_wp.iterdir():
+            if item.name in ("wp-content", "wp-config.php"):
+                continue
+            target = root / item.name
+            if target.is_dir():
+                shutil.rmtree(target)
+            elif target.exists():
+                target.unlink()
+            if item.is_dir():
+                shutil.copytree(item, target)
+            else:
+                shutil.copy2(item, target)
+
+        # Copy new wp-content except existing themes/plugins/uploads
+        wp_content_src = src_wp / "wp-content"
+        wp_content_dst = root / "wp-content"
+        if wp_content_dst.exists():
+            for item in wp_content_src.iterdir():
+                target = wp_content_dst / item.name
+                if not target.exists():
+                    shutil.copytree(item, target) if item.is_dir() else shutil.copy2(item, target)
+        else:
+            shutil.copytree(wp_content_src, wp_content_dst)
+
+        # Cleanup tmp
+        shutil.rmtree(tmp, ignore_errors=True)
+
+        # Apply pending DB schema upgrades locally. An unauthenticated
+        # wp-admin/upgrade.php request cannot run them (needs an admin session).
+        php_code = (
+            "$_SERVER['HTTP_HOST']='localhost';define('WP_ADMIN',true);"
+            "require 'wp-load.php';require ABSPATH.'wp-admin/includes/upgrade.php';wp_upgrade();"
+        )
+        try:
+            result = subprocess.run(
+                [php_binary(), "-r", php_code],
+                cwd=str(root), capture_output=True, text=True, check=False, timeout=120,
+            )
+            if result.returncode:
+                detail = (result.stderr or result.stdout).strip()
+                detail = detail.splitlines()[-1] if detail else "exit " + str(result.returncode)
+                console.print(f"[yellow]Warning:[/yellow] wp_upgrade() failed ({detail}); open wp-admin once to finish the upgrade.")
+        except (OSError, subprocess.TimeoutExpired) as error:
+            console.print(f"[yellow]Warning:[/yellow] could not run wp_upgrade() with {php_binary()}: {error}")
+
+    console.print(f"[green]✓ WordPress updated for {site}[/green]")
+    console.print(f"  Backup saved at: {snap_dir}")
+
+
+def cli_update_all():
+    from rich.console import Console
+    from rich.progress import Progress
+    console = Console()
+    sites = get_all_sites()
+    wp_sites = [s for s in sites if s["type"] == "WP"]
+
+    if not wp_sites:
+        console.print("[yellow]No WordPress sites found[/yellow]")
+        return
+
+    with Progress() as progress:
+        task = progress.add_task("[bold]Updating all WordPress sites...", total=len(wp_sites))
+        for s in wp_sites:
+            progress.update(task, description=f"[bold]Updating {s['name']}...")
+            try:
+                cli_update_wp(s["name"])
+            except Exception as e:
+                console.print(f"[red]Error updating {s['name']}:[/red] {e}")
+            progress.update(task, advance=1)
+
+    console.print("[green]✓ All WordPress sites updated[/green]")
+
+
+def is_local_domain(domain: str) -> bool:
+    return domain.endswith(".test") or domain.endswith(".localhost") or domain == "localhost"
+
+def cli_ssl(site: str):
+    from rich.console import Console
+    console = Console()
+    info = get_site_info(site)
+    if not info["root"]:
+        console.print(f"[red]Error:[/red] site '{site}' not found")
+        return
+
+    if is_local_domain(site):
+        cert_path = Path.home() / f"{site}.pem"
+        key_path = Path.home() / f"{site}-key.pem"
+        with console.status(f"[bold]Generating local SSL for {site} via mkcert..."):
+            ensure_admin()
+            caroot_out, _, caroot_rc = run(["mkcert", "-CAROOT"])
+            ca_path = Path(caroot_out.strip()) / "rootCA.pem" if caroot_rc == 0 else None
+            trusted = False
+            if ca_path and ca_path.exists():
+                # rootCA.pem existing is not enough: it must be trusted in the system keychain
+                fp, _, _ = run(["openssl", "x509", "-in", str(ca_path), "-noout", "-fingerprint", "-sha256"])
+                digest = fp.split("=", 1)[-1].replace(":", "").strip().upper() if "=" in fp else ""
+                keychain, _, _ = run(["security", "find-certificate", "-a", "-Z", "/Library/Keychains/System.keychain"])
+                trusted = bool(digest) and digest in keychain.upper()
+            if not trusted:
+                _, install_err, install_rc = run(["mkcert", "-install"], timeout=180)
+                if install_rc != 0:
+                    detail = install_err.strip().splitlines()[-1] if install_err.strip() else f"exit {install_rc}"
+                    console.print(f"[yellow]Warning:[/yellow] local CA not installed ({detail}); run `mkcert -install` once in a terminal so browsers trust local certs.")
+            # Explicit output paths: mkcert otherwise writes to the current directory,
+            # while the nginx config below points at the home directory.
+            out, err, rc = run(["mkcert", "-cert-file", str(cert_path), "-key-file", str(key_path), site])
+            if rc != 0:
+                console.print(f"[red]mkcert failed:[/red] {err or out}")
+                return
+        # Update Nginx config
+        conf = get_runtime().runtime.nginx_available / f"{site}.conf"
+        if conf.exists():
+            text = conf.read_text()
+            ssl_block = (
+                f"    ssl_certificate {cert_path};\n"
+                f"    ssl_certificate_key {key_path};\n"
+                f"    ssl_protocols TLSv1.2 TLSv1.3;\n"
+                f"    ssl_ciphers ECDHE-RSA-AES128-GCM-SHA256:HIGH:!aNULL:!MD5:!RC4:!DHE;\n"
+                f"    ssl_prefer_server_ciphers on;\n"
+                f"    ssl_session_cache shared:SSL:10m;\n"
+                f"    ssl_session_timeout 10m;\n"
+            )
+            if "listen 443 ssl" not in text:
+                text = text.replace("listen 80;", "listen 80;\n    listen 443 ssl http2;", 1)
+            # Also listen on IPv6: browsers prefer ::1 (from /etc/hosts) and would
+            # otherwise hit another vhost's cert -> ERR_CERT_COMMON_NAME_INVALID.
+            if "listen [::]:80;" not in text:
+                text = text.replace("listen 80;", "listen 80;\n    listen [::]:80;", 1)
+            if "listen [::]:443" not in text:
+                text = text.replace(
+                    "listen 443 ssl http2;",
+                    "listen 443 ssl http2;\n    listen [::]:443 ssl http2;", 1,
+                )
+            if "ssl_certificate" not in text:
+                # Insert SSL block after the line containing "root "
+                text = re.sub(r"(^    root [^\n]+)", rf"\1\n{ssl_block}", text, count=1, flags=re.MULTILINE)
+            else:
+                text = re.sub(r"ssl_certificate\s+[^;]+;", f"ssl_certificate {cert_path};", text)
+                text = re.sub(r"ssl_certificate_key\s+[^;]+;", f"ssl_certificate_key {key_path};", text)
+            # Write config with sudo
+            import base64
+            b64 = base64.b64encode(text.encode()).decode()
+            _, tee_err, tee_rc = run(["bash", "-c", f"echo {b64} | base64 -d | sudo tee {conf} > /dev/null"])
+            if tee_rc != 0:
+                console.print(f"[red]Error:[/red] could not write {conf} ({tee_err or tee_rc})")
+                return
+        # Validate the full config before reloading with it
+        nginx_conf = str(get_runtime().runtime.nginx_available.parent / "nginx.conf")
+        _, err, rc = pkexec([nginx_binary(), "-c", nginx_conf, "-t"])
+        if rc != 0:
+            console.print(f"[red]Nginx config test failed:[/red] {err}")
+            return
+        # Reload Nginx
+        _, err, rc = pkexec([nginx_binary(), "-s", "reload"])
+        if rc == 0:
+            console.print(f"[green]✓ SSL enabled for https://{site} (mkcert)[/green]")
+        else:
+            console.print(f"[red]Nginx reload failed:[/red] {err}")
+    else:
+        with console.status(f"[bold]Obtaining SSL for {site} via certbot..."):
+            out, err, rc = pkexec(["certbot", "--nginx", "-d", site, "--non-interactive",
+                                   "--agree-tos", "--email", "admin@localhost", "--redirect"])
+        if rc == 0:
+            console.print(f"[green]✓ SSL obtained for https://{site}[/green]")
+        else:
+            console.print(f"[red]SSL failed:[/red] {err or out}")
+            console.print("[yellow]Make sure the domain points to this server and port 80/443 are accessible[/yellow]")
+
+
+def cli_export(site: str):
+    from rich.console import Console
+    console = Console()
+    root = get_site_root(site)
+    if not root or not root.exists():
+        console.print(f"[red]Error:[/red] site '{site}' not found")
+        return
+
+    export_dir = Path("/tmp") / f"export-{site}"
+    if export_dir.exists():
+        shutil.rmtree(export_dir)
+    export_dir.mkdir(parents=True)
+
+    with console.status(f"[bold]Exporting {site}..."):
+        # Backup to export dir
+        backup_site(site, export_dir)
+
+        # Copy nginx config
+        conf = get_runtime().runtime.nginx_available / f"{site}.conf"
+        if conf.exists():
+            shutil.copy(conf, export_dir / "nginx.conf")
+
+        # Create export info
+        meta = {"site": site, "export_date": datetime.now().isoformat(),
+                "instructions": "Import: sites restore SITE /path/to/backup"}
+        json.dump(meta, open(export_dir / "export.json", "w"), indent=2)
+
+        # Package everything
+        pkg = Path("/tmp") / f"{site}-export.tar.gz"
+        subprocess.run(
+            ["tar", "czf", str(pkg), "-C", str(export_dir), "."],
+            check=True, timeout=60,
+        )
+
+    size = pkg.stat().st_size / 1024 / 1024
+    console.print(f"[green]✓ Exported:[/green] {pkg} ({size:.1f} MB)")
+    console.print(f"  To import: [bold]sites restore {site} {export_dir}[/bold]")
+    shutil.rmtree(export_dir, ignore_errors=True)
+
+
+# ============= TUI Dashboard (Textual) =============
+def run_dashboard():
+    from textual.app import App, ComposeResult
+    from textual.widgets import Header, Footer, Static, DataTable, RichLog, Button, Label, Input
+    from textual.containers import Grid, Horizontal, Vertical, VerticalScroll, Container
+    from textual.screen import Screen
+    from textual.reactive import reactive
+    from textual import work
+    from textual.binding import Binding
+    from rich.text import Text
+    from rich.table import Table as RichTable
+    import asyncio
+
+    class CreateDialog(Screen):
+        """Dialog for creating a new site"""
+        CSS = """
+        Screen {
+            background: $surface 60%;
+        }
+        #dialog {
+            width: 50;
+            height: auto;
+            border: thick $primary;
+            background: $surface;
+            padding: 1 2;
+            margin: 5 8;
+        }
+        Input {
+            margin: 1 0;
+        }
+        .actions {
+            height: 3;
+            content-align: center middle;
+        }
+        Button {
+            margin: 0 1;
+        }
+        """
+
+        def compose(self):
+            with Vertical(id="dialog"):
+                yield Static("[bold]Create New Site[/bold]", id="title")
+                yield Label("Domain name:")
+                yield Input(placeholder="e.g. mydomain.test", id="domain-input")
+                yield Label("Type:")
+                yield Horizontal(
+                    Button("   Plain Site   ", id="create-plain", variant="default"),
+                    Button("   WordPress   ", id="create-wp", variant="primary"),
+                )
+
+        def on_button_pressed(self, event):
+            domain = self.query_one("#domain-input", Input).value.strip()
+            if not domain:
+                self.query_one("#domain-input", Input).focus()
+                return
+            if event.button.id == "create-plain":
+                self.dismiss((domain, False))
+            elif event.button.id == "create-wp":
+                self.dismiss((domain, True))
+
+    class SiteActionsDialog(Screen):
+        """Dialog for site actions"""
+        CSS = """
+        Screen {
+            background: $surface 60%;
+        }
+        #dialog {
+            width: 56;
+            height: auto;
+            border: thick $primary;
+            background: $surface;
+            padding: 1 2;
+            margin: 2 6;
+        }
+        #title {
+            text-style: bold;
+            padding: 0 0 1 0;
+        }
+        #wp-only {
+            color: $text-muted;
+            padding: 0 0 1 0;
+        }
+        .actions-grid {
+            height: auto;
+            max-height: 22;
+        }
+        Button {
+            margin: 0 1;
+            min-width: 22;
+        }
+        .bottom-row {
+            height: 3;
+            content-align: center middle;
+        }
+        """
+
+        def __init__(self, site: str, is_wp: bool):
+            super().__init__()
+            self.site = site
+            self.is_wp = is_wp
+
+        def compose(self):
+            with Vertical(id="dialog"):
+                yield Static(f"[bold]Site: {self.site}[/bold]", id="title")
+                with VerticalScroll(classes="actions-grid"):
+                    yield Button("📦 Backup", id="act-backup", variant="primary")
+                    yield Button("📸 Snapshot", id="act-snapshot", variant="default")
+                    yield Button("📋 Restore", id="act-restore", variant="default")
+                    if self.is_wp:
+                        yield Button("🔄 Update WordPress", id="act-update-wp", variant="warning")
+                    yield Button("🔒 SSL", id="act-ssl", variant="default")
+                    yield Button("📤 Export", id="act-export", variant="default")
+                if self.is_wp:
+                    yield Static("[dim]WordPress detected — update available[/dim]", id="wp-only")
+                yield Horizontal(
+                    Button("✕ Close", id="act-close", variant="error"),
+                    classes="bottom-row",
+                )
+
+        def on_button_pressed(self, event):
+            mapping = {
+                "act-backup": "backup",
+                "act-snapshot": "snapshot",
+                "act-restore": "restore",
+                "act-update-wp": "update-wp",
+                "act-ssl": "ssl",
+                "act-export": "export",
+            }
+            action = mapping.get(event.button.id)
+            if action:
+                self.dismiss(action)
+            elif event.button.id == "act-close":
+                self.dismiss(None)
+
+    class SitesApp(App):
+        TITLE = "Sites Dashboard"
+        CSS = """
+        Screen {
+            background: $surface;
+        }
+
+        .services-box {
+            height: auto;
+            border: solid $primary;
+            margin: 0 1;
+            padding: 0 1;
+        }
+
+        .services-box Static {
+            padding: 0 1;
+        }
+
+        .services-row {
+            height: 1;
+        }
+
+        .title-bar {
+            height: 3;
+            content-align: center middle;
+            text-style: bold;
+            background: $primary;
+            color: $text;
+        }
+
+        DataTable {
+            height: 1fr;
+            margin: 0 1;
+            border: solid $secondary;
+        }
+
+        DataTable > .datatable--header {
+            background: $secondary;
+            color: $text;
+            text-style: bold;
+        }
+
+        .status-bar {
+            height: 3;
+            margin: 0 1;
+            padding: 0 1;
+            background: $boost;
+        }
+
+        #actions-bar {
+            layout: grid;
+            grid-size: 5 2;
+            height: auto;
+            margin: 0 1;
+            dock: bottom;
+        }
+
+        #actions-bar Button {
+            width: 100%;
+            margin: 0;
+        }
+
+        Button {
+            margin: 0 1;
+        }
+
+        Button:hover {
+            text-style: bold;
+        }
+
+        #refresh-label {
+            padding: 0 1;
+            height: 1;
+            text-align: right;
+            color: $text-muted;
+        }
+        """
+
+        def compose(self):
+            yield Header()
+            yield Container(
+                Static("[bold]Services[/bold]", id="svc-title"),
+                Static(id="svc-status", classes="services-box"),
+                Static("[bold]Sites[/bold]", id="sites-title"),
+                DataTable(id="sites-table"),
+                Static(id="refresh-label"),
+                Grid(
+                    Button("↻ Refresh", id="refresh", variant="primary"),
+                    Button("✓ Check", id="check", variant="default"),
+                    Button("▶ Start All", id="start", variant="success"),
+                    Button("■ Stop All", id="stop", variant="error"),
+                    Button("⟳ Restart", id="restart", variant="warning"),
+                    Button("🔌 Toggle", id="toggle", variant="default"),
+                    Button("🔧 Fix Perms", id="fix-perms", variant="default"),
+                    Button("⚙ Actions", id="actions", variant="default"),
+                    Button("➕ Create", id="create", variant="primary"),
+                    id="actions-bar",
+                ),
+            )
+            yield Footer()
+
+        def on_mount(self):
+            self.refresh_count = 0
+            table = self.query_one("#sites-table", DataTable)
+            table.add_columns("Site", "Status", "HTTP", "PHP", "Type", "Root")
+            self.refresh_all()
+
+        def refresh_all(self):
+            self.refresh_count += 1
+            self.update_services()
+            self.update_sites()
+            self.query_one("#refresh-label", Static).update(
+                f"[dim]refreshed: {time.strftime('%H:%M:%S')}[/dim]"
+            )
+
+        def update_services(self):
+            svcs = get_service_status()
+            text = Text()
+            for i, svc in enumerate(svcs):
+                if i > 0:
+                    text.append("\n")
+                dot = "●" if svc["status"] == "active" else "○"
+                color = "green" if svc["status"] == "active" else "red" if svc["status"] == "failed" else "yellow"
+                text.append(f"{dot} ", style=color)
+                text.append(f"{svc['name']} ", style="bold")
+                text.append(f"[{svc['status']}]", style=color)
+                text.append(f" {svc['info']}")
+            self.query_one("#svc-status", Static).update(text)
+
+        def update_sites(self):
+            sites = get_all_sites()
+            table = self.query_one("#sites-table", DataTable)
+            table.clear()
+
+            for s in sites:
+                status = "✅ ON" if s["enabled"] else "⛔ OFF"
+                http = "[dim]?[/dim]"
+                type_color = {"WP": "green", "CI": "yellow", "site": "cyan"}
+                stype = f"[{type_color.get(s['type'], 'white')}]{s['type']}[/{type_color.get(s['type'], 'white')}]"
+
+                root = s["root"].replace(str(get_runtime().webroot) + "/", "") if s["root"] else "-"
+                status_text = Text.from_markup(status)
+                http_text = Text.from_markup(http)
+                type_text = Text.from_markup(stype)
+                table.add_row(s["name"], status_text, http_text, s["php"], type_text, root)
+
+        @work
+        async def action_toggle(self):
+            table = self.query_one("#sites-table", DataTable)
+            row_key, col = table.cursor_coordinate
+            if row_key is None:
+                return
+            site = table.get_row_at(row_key)[0]
+            info = get_site_info(site)
+            with self.app.suspend():
+                if info["enabled"]:
+                    cli_disable(site)
+                else:
+                    cli_enable(site)
+            self.refresh_all()
+
+        @work
+        async def action_refresh(self):
+            self.refresh_all()
+
+        @work
+        async def action_check(self):
+            table = self.query_one("#sites-table", DataTable)
+            sites = get_all_sites()
+            sites_data = [(s["name"], s["enabled"]) for s in sites]
+            table.clear()
+            for name, enabled in sites_data:
+                status = "✅ ON" if enabled else "⛔ OFF"
+                if enabled:
+                    code = site_http_check(name)
+                    if code == 200 or code == 301 or code == 302:
+                        http = f"[green]{code}[/green]"
+                    elif code == 0:
+                        http = "[red]ERR[/red]"
+                    else:
+                        http = f"[red]{code}[/red]"
+                else:
+                    http = "-"
+                info = get_site_info(name)
+                root = info["root"].replace(str(get_runtime().webroot) + "/", "") if info["root"] else "-"
+                type_color = {"WP": "green", "CI": "yellow", "site": "cyan"}
+                stype = f"[{type_color.get(info['type'], 'white')}]{info['type']}[/{type_color.get(info['type'], 'white')}]"
+                status_text = Text.from_markup(status)
+                http_text = Text.from_markup(http)
+                type_text = Text.from_markup(stype)
+                table.add_row(name, status_text, http_text, info["php"], type_text, root)
+            self.refresh_all()
+
+        @work
+        async def action_start(self):
+            with self.app.suspend():
+                cli_start()
+            self.refresh_all()
+
+        @work
+        async def action_stop(self):
+            with self.app.suspend():
+                cli_stop()
+            self.refresh_all()
+
+        @work
+        async def action_restart(self):
+            with self.app.suspend():
+                cli_restart()
+            self.refresh_all()
+
+        @work
+        async def action_create(self):
+            dialog = CreateDialog()
+            result = await self.push_screen_wait(dialog)
+            if result:
+                domain, wp = result
+                with self.app.suspend():
+                    cli_create(domain, wp)
+                self.refresh_all()
+
+        @work
+        async def action_fix_permissions(self):
+            table = self.query_one("#sites-table", DataTable)
+            if table.row_count == 0:
+                return
+            row_key, col = table.cursor_coordinate
+            if row_key is None:
+                # Fix all sites
+                with self.app.suspend():
+                    fix_all_permissions()
+            else:
+                site = table.get_row_at(row_key)[0]
+                info = get_site_info(site)
+                if info["type"] == "WP" and info["root"]:
+                    root = Path(info["root"])
+                    with self.app.suspend():
+                        ok = fix_wp_permissions(root)
+                        from rich.console import Console
+                        Console().print(f"[green]✓ Permissions fixed for {site}[/green]" if ok else f"[red]Permission fix failed for {site}[/red]")
+            self.refresh_all()
+
+        @work
+        async def action_actions(self):
+            table = self.query_one("#sites-table", DataTable)
+            row_key, col = table.cursor_coordinate
+            if row_key is None or not table.is_valid_row_index(row_key):
+                return
+            site = table.get_row_at(row_key)[0]
+            info = get_site_info(site)
+            is_wp = info["type"] == "WP"
+            dialog = SiteActionsDialog(site, is_wp)
+            action = await self.push_screen_wait(dialog)
+            if not action:
+                return
+            if action == "backup":
+                with self.app.suspend():
+                    cli_backup(site)
+            elif action == "snapshot":
+                with self.app.suspend():
+                    cli_snapshot(site)
+            elif action == "restore":
+                site_dir = get_runtime().backup_dir / site
+                if not site_dir.exists():
+                    console.log(f"[red]No backups found for {site}[/red]")
+                    return
+                backups = sorted(site_dir.iterdir(), key=lambda p: p.name, reverse=True) if site_dir.exists() else []
+                class RestoreDialog(Screen):
+                    CSS = """
+                    Screen { background: $surface 60%; }
+                    #dialog { width: 68; height: auto; border: thick $primary; background: $surface; padding: 1 2; margin: 3 6; }
+                    #list { height: 12; }
+                    Button { margin: 0 1; }
+                    """
+                    def compose(self):
+                        with Vertical(id="dialog"):
+                            yield Static(f"[bold]Restore {site} — select backup:[/bold]")
+                            with VerticalScroll(id="list"):
+                                for b in backups:
+                                    label = b.name
+                                    extra = ""
+                                    meta_file = b / "backup.json"
+                                    if meta_file.exists():
+                                        try:
+                                            meta = json.loads(meta_file.read_text())
+                                            extra = f" ({meta.get('type', 'site')})"
+                                        except Exception:
+                                            pass
+                                    yield Button(f"  {label}{extra}", id=f"bkp-{label}", variant="default")
+                            yield Horizontal(
+                                Button("✕ Cancel", id="cancel", variant="error"),
+                                classes="bottom-row",
+                            )
+                    def on_button_pressed(self, ev):
+                        if ev.button.id.startswith("bkp-"):
+                            label = ev.button.id[4:]
+                            self.dismiss(str(site_dir / label))
+                        else:
+                            self.dismiss(None)
+                bp = await self.push_screen_wait(RestoreDialog())
+                if bp:
+                    with self.app.suspend():
+                        cli_restore(site, bp)
+            elif action == "update-wp":
+                with self.app.suspend():
+                    cli_update_wp(site)
+            elif action == "ssl":
+                with self.app.suspend():
+                    cli_ssl(site)
+            elif action == "export":
+                with self.app.suspend():
+                    cli_export(site)
+            self.refresh_all()
+
+        async def on_button_pressed(self, event):
+            btn_id = event.button.id
+            if btn_id == "refresh":
+                self.action_refresh()
+            elif btn_id == "check":
+                self.action_check()
+            elif btn_id == "start":
+                self.action_start()
+            elif btn_id == "stop":
+                self.action_stop()
+            elif btn_id == "restart":
+                self.action_restart()
+            elif btn_id == "toggle":
+                self.action_toggle()
+            elif btn_id == "fix-perms":
+                self.action_fix_permissions()
+            elif btn_id == "actions":
+                self.action_actions()
+            elif btn_id == "create":
+                self.action_create()
+
+    SitesApp().run()
+
+
+# ============= Main Entry =============
+def main():
+    import typer
+    app = typer.Typer(
+        name="sites",
+        help="Website & Service Manager",
+        rich_markup_mode="rich",
+        no_args_is_help=True,
+    )
+
+    @app.callback()
+    def initialize():
+        try:
+            get_runtime()
+        except RuntimeError as error:
+            typer.echo(f"Error: {error}", err=True)
+            raise typer.Exit(1)
+
+    @app.command()
+    def list():
+        """List all sites with status"""
+        cli_list()
+
+    @app.command()
+    def check():
+        """HTTP check all enabled sites"""
+        cli_check()
+
+    @app.command()
+    def services():
+        """Show service status"""
+        cli_services()
+
+    @app.command()
+    def enable(name: str = typer.Argument(..., help="Site name")):
+        """Enable a site"""
+        cli_enable(name)
+
+    @app.command()
+    def disable(name: str = typer.Argument(..., help="Site name")):
+        """Disable a site"""
+        cli_disable(name)
+
+    @app.command()
+    def start():
+        """Start all services"""
+        cli_start()
+
+    @app.command()
+    def stop():
+        """Stop all services"""
+        cli_stop()
+
+    @app.command()
+    def restart(
+        name: Optional[str] = typer.Argument(None, help="Service name (optional)")):
+        """Restart all services or a named service"""
+        cli_restart(name)
+
+    @app.command()
+    def create(
+        domain: str = typer.Argument(..., help="Domain name (e.g. mydomain.test)"),
+        wp: bool = typer.Option(False, "--wp", help="Install WordPress"),
+    ):
+        """Create a new site"""
+        cli_create(domain, wp)
+
+    @app.command()
+    def backup(site: str = typer.Argument(..., help="Site name")):
+        """Backup a site"""
+        cli_backup(site)
+
+    @app.command()
+    def restore(
+        site: str = typer.Argument(..., help="Site name"),
+        path: str = typer.Argument(..., help="Backup path"),
+    ):
+        """Restore a site from backup"""
+        cli_restore(site, path)
+
+    @app.command()
+    def snapshot(site: str = typer.Argument(..., help="Site name")):
+        """Quick snapshot of a site"""
+        cli_snapshot(site)
+
+    @app.command()
+    def update_wordpress(site: str = typer.Argument(..., help="Site name")):
+        """Update WordPress for a site"""
+        cli_update_wp(site)
+
+    @app.command()
+    def update_all():
+        """Update all WordPress sites"""
+        cli_update_all()
+
+    @app.command()
+    def ssl(site: str = typer.Argument(..., help="Site name")):
+        """Obtain SSL certificate via certbot"""
+        cli_ssl(site)
+
+    @app.command()
+    def export(site: str = typer.Argument(..., help="Site name")):
+        """Export a site for transfer"""
+        cli_export(site)
+
+    @app.command()
+    def fix_permissions(site: Optional[str] = typer.Argument(None, help="Site name (optional, fixes all if omitted)")):
+        """Fix WordPress permissions for a site or all sites"""
+        if site:
+            from rich.console import Console
+            console = Console()
+            info = get_site_info(site)
+            if not info["root"]:
+                console.print(f"[red]Error:[/red] site '{site}' not found")
+                return
+            root = Path(info["root"])
+            if fix_wp_permissions(root):
+                console.print(f"[green]✓ Permissions fixed for {site}[/green]")
+            else:
+                console.print(f"[red]Error:[/red] could not fix permissions for {site}")
+        else:
+            fix_all_permissions()
+
+    @app.command()
+    def dashboard():
+        """Interactive TUI dashboard"""
+        run_dashboard()
+
+    app()
+
+
+if __name__ == "__main__":
+    main()

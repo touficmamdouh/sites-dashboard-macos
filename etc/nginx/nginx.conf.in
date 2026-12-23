@@ -1,0 +1,2 @@
+events {}
+http { include "__SITES_DASHBOARD_DIR__/etc/nginx/mime.types"; include "__SITES_DASHBOARD_DIR__/etc/nginx/servers/*"; }
